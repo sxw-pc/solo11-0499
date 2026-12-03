@@ -6,7 +6,7 @@ from .crew import positions, retained
 from .store import Reject, decision, replay, instant
 
 KINDS = {
-    'mount': ('segment','bracket','group','request','mount_permit','start','receipt','device','config'),
+    'mount': ('segment','bracket','group','request','mount_permit','start','receipt','device','config','offload_batch'),
     'crew': ('plan','job','crew_permit','position','handoff','rescue','weather','qualification','node','edge','band'),
     'structure': ('component','defect','order','batch','material','inspection','proof','delivery','responsibility','device'),
 }

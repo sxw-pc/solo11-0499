@@ -3,7 +3,7 @@ CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_vali
 CREATE TABLE commands (
  seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, route TEXT NOT NULL,
  accepted TEXT NOT NULL, request TEXT NOT NULL CHECK(json_valid(request)),
- result TEXT CHECK(json_valid(result))
+ result TEXT CHECK(result IS NULL OR json_valid(result))
 );
 CREATE TABLE facts (
  seq INTEGER NOT NULL REFERENCES commands(seq), ordinal INTEGER NOT NULL,

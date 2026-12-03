@@ -10,7 +10,7 @@ from .query import status
 from .store import connect, decision, encode, execute, initialize, Reject
 
 ACTIONS = {
-    'mount': (mount, 'request reserve start receipt withdraw'),
+    'mount': (mount, 'request reserve start receipt withdraw offload attest'),
     'crew': (crew, 'permit enter move exit weather handoff'),
     'structure': (structure, 'defect reinforce verify revoke accept restore'),
 }

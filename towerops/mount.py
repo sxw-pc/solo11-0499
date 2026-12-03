@@ -1,6 +1,11 @@
 """Reservations and physical attachment generations."""
 from .capacity import exceed, groups, load, reconcile, weather, covers
-from .store import Reject, decision, instant, integer
+from .store import Reject, decision, encode, instant, integer
+
+# 入账凭据粒度：值班室选定整组证据结算。一批离塔照片共同作为一批拆离的凭据，
+# 凡在批次每种同时成立的解释中都被见证的开工单即予结清；照片与开工单的逐一
+# 对应在唯一确定前不写死，留在批次账上由补证细化，已结清的拆离不重复入账。
+OFFLOAD_GRANULARITY = 'group'
 
 
 def request(s, c):
@@ -112,6 +117,33 @@ def apply_acceptance(s, rec, device):
     return 'OK'
 
 
+def offload_locks(s, exclude=None):
+    """Detach work orders reserved by still-pending offload batches."""
+    locked = {}
+    for batch in s.all('offload_batch'):
+        if batch['id'] == exclude or batch['state'] != 'open':
+            continue
+        for record in batch['records'].values():
+            for start in record['candidates']:
+                if start not in batch['settled']:
+                    locked.setdefault(start, batch['id'])
+    return locked
+
+
+def settle_start(s, rec, o):
+    s.put('start', o['id'], dict(o, state='settled'))
+    for pending in s.all('receipt'):
+        if pending['start'] == o['id'] and pending['id'] != rec['id'] and pending['state'] == 'pending':
+            s.put('receipt', pending['id'], dict(pending, state='isolated', reason='START_SETTLED'))
+
+
+def complete_request(s, rec, r, o, withdrawn=False):
+    s.put('request', r['id'], dict(r, state='withdrawn' if withdrawn else 'completed', reserved=False))
+    permit = s.get('mount_permit', o['permit'])
+    s.put('mount_permit', permit['id'], dict(permit, state='settled'))
+    return s.put('receipt', rec['id'], dict(rec, state='applied', reason='OK'))
+
+
 def receipt(s, c):
     o = s.get('start', c['start'])
     r = s.get('request', o['request'])
@@ -131,6 +163,8 @@ def receipt(s, c):
         reason = 'RECEIPT_ACTION_MISMATCH'
     elif o['state'] != 'open' and not (o['state'] == 'fixed' and c['action'] == 'accept'):
         reason = 'START_SETTLED'
+    elif c['action'] == 'detach' and o['id'] in offload_locks(s):
+        reason = 'OFFLOAD_BATCH_PENDING'
     if reason:
         obj = s.put('receipt', rec['id'], dict(rec, state='isolated', reason=reason))
         return decision(reason, evidence, object=obj)
@@ -152,23 +186,17 @@ def receipt(s, c):
                 apply_acceptance(s, pending, s.get('device', device['id']))
         from .structure import sync_responsibilities
         sync_responsibilities(s)
-    else:
-        if action == 'detach':
-            target = s.get('device', o['generation'])
-            if target['state'] == 'removed' or target['bracket'] != o['bracket'] or c['at'] < target['fixed_at']:
-                obj = s.put('receipt', rec['id'], dict(rec, state='isolated', reason='DETACH_TARGET_INVALID'))
-                return decision('DETACH_TARGET_INVALID', evidence, object=obj)
-            config(s, target, 'removed', rec)
-            from .structure import sync_responsibilities
-            sync_responsibilities(s)
-        s.put('start', o['id'], dict(o, state='settled'))
-        for pending in s.all('receipt'):
-            if pending['start'] == o['id'] and pending['id'] != rec['id'] and pending['state'] == 'pending':
-                s.put('receipt', pending['id'], dict(pending, state='isolated', reason='START_SETTLED'))
-    s.put('request', r['id'], dict(r, state='withdrawn' if action == 'not-installed' else 'completed', reserved=False))
-    permit = s.get('mount_permit', o['permit'])
-    s.put('mount_permit', permit['id'], dict(permit, state='settled'))
-    obj = s.put('receipt', rec['id'], dict(rec, state='applied', reason='OK'))
+    if action == 'detach':
+        target = s.get('device', o['generation'])
+        if target['state'] == 'removed' or target['bracket'] != o['bracket'] or c['at'] < target['fixed_at']:
+            obj = s.put('receipt', rec['id'], dict(rec, state='isolated', reason='DETACH_TARGET_INVALID'))
+            return decision('DETACH_TARGET_INVALID', evidence, object=obj)
+        config(s, target, 'removed', rec)
+        from .structure import sync_responsibilities
+        sync_responsibilities(s)
+    if action != 'fix':
+        settle_start(s, rec, o)
+    obj = complete_request(s, rec, r, o, withdrawn=action == 'not-installed')
     return decision(evidence=evidence, object=obj, capacity=reconcile(s, rec['id']))
 
 
@@ -182,3 +210,147 @@ def withdraw(s, c):
         p = s.get('mount_permit', r['permit'])
         s.put('mount_permit', p['id'], dict(p, state='withdrawn'))
     return decision(evidence=[r['id'], *open_starts], object=obj, capacity=reconcile(s, c['id']))
+
+
+def matching(records, candidates, dropped=()):
+    """One assignment of every record to a distinct candidate work order, or None."""
+    dropped = set(dropped)
+    owner = {}
+
+    def augment(evidence, seen):
+        for start in candidates[evidence]:
+            if start in dropped or start in seen:
+                continue
+            seen.add(start)
+            if start not in owner or augment(owner[start], seen):
+                owner[start] = evidence
+                return True
+        return False
+
+    for evidence in records:
+        if not augment(evidence, set()):
+            return None
+    return {evidence: start for start, evidence in owner.items()}
+
+
+def interpretation(records, candidates):
+    """Work orders witnessed in every valid interpretation, and each record's viable targets."""
+    if matching(records, candidates) is None:
+        return None
+    orders = sorted({start for starts in candidates.values() for start in starts})
+    essential = {start for start in orders if matching(records, candidates, dropped=[start]) is None}
+    viable = {}
+    for evidence in records:
+        rest = [other for other in records if other != evidence]
+        viable[evidence] = sorted(start for start in candidates[evidence]
+                                  if matching(rest, candidates, dropped=[start]) is not None)
+    return essential, viable
+
+
+def settle_essential(s, batch, essential, settled, records, viable, actor):
+    """Settle every work order the batch proves off-tower that is not settled yet."""
+    receipts = {}
+    for start in sorted(essential):
+        if start in settled:
+            continue
+        o = s.get('start', start)
+        r = s.get('request', o['request'])
+        target = s.get('device', o['generation'])
+        voucher = sorted(e for e in records if start in viable[e])
+        rec = s.new('receipt', encode([batch, start]),
+                    dict(start=o['id'], generation=o['generation'], bracket=o['bracket'],
+                         at=max(records[e]['at'] for e in voucher), action='detach', actor=actor,
+                         evidence_id=batch, state='pending', batch=batch, evidence_group=voucher,
+                         attributed_evidence=voucher[0] if len(voucher) == 1 else None))
+        config(s, target, 'removed', rec)
+        settle_start(s, rec, o)
+        receipts[start] = complete_request(s, rec, r, o)['id']
+        settled[start] = receipts[start]
+    if receipts:
+        from .structure import sync_responsibilities
+        sync_responsibilities(s)
+    return receipts
+
+
+def refresh_receipts(s, settled, records, viable):
+    """Refine evidence attribution on already-settled detach receipts."""
+    for start, key in settled.items():
+        voucher = sorted(e for e in records if start in viable[e])
+        attributed = voucher[0] if len(voucher) == 1 else None
+        rec = s.get('receipt', key)
+        if rec['evidence_group'] != voucher or rec['attributed_evidence'] != attributed:
+            s.put('receipt', key, dict(rec, evidence_group=voucher, attributed_evidence=attributed))
+
+
+def settle_batch(s, c, key, batch, records):
+    evidence_ids = sorted(records)
+    analysis = interpretation(evidence_ids, {e: records[e]['candidates'] for e in evidence_ids})
+    if analysis is None:
+        raise Reject('OFFLOAD_INTERPRETATION_CONFLICT', [key, *evidence_ids])
+    essential, viable = analysis
+    settled = dict(batch['settled']) if batch else {}
+    receipts = settle_essential(s, key, essential, settled, records, viable, c['actor'])
+    refresh_receipts(s, settled, records, viable)
+    attribution = {e: viable[e][0] for e in evidence_ids if len(viable[e]) == 1}
+    state = 'attributed' if len(attribution) == len(evidence_ids) else 'open'
+    body = dict(granularity=OFFLOAD_GRANULARITY, state=state, records=records, settled=settled,
+                attribution=attribution,
+                evidence=sorted(set(evidence_ids) | set(settled.values()) |
+                                {start for record in records.values() for start in record['candidates']}))
+    obj = s.new('offload_batch', key, body) if batch is None else s.put('offload_batch', key, dict(batch, **body))
+    return decision(evidence=[key, *evidence_ids, *settled, *settled.values()], object=obj,
+                    granularity=OFFLOAD_GRANULARITY, settled=receipts, attribution=attribution,
+                    pending=[e for e in evidence_ids if e not in attribution],
+                    capacity=reconcile(s, c['id']) if receipts else None)
+
+
+def offload(s, c):
+    key = c.get('batch', c['id'])
+    incoming = c.get('records')
+    if not isinstance(incoming, list) or not incoming:
+        raise ValueError('offload records required')
+    batches = {b['id']: b for b in s.all('offload_batch')}
+    batch = batches.get(key)
+    consumed = {e for b in batches.values() for e in b['records']}
+    locked = offload_locks(s, exclude=key)
+    records = dict(batch['records']) if batch else {}
+    for record in incoming:
+        evidence = record.get('evidence')
+        if not isinstance(evidence, str) or not evidence:
+            raise ValueError('record evidence required')
+        if evidence in consumed or evidence in records:
+            raise Reject('OFFLOAD_EVIDENCE_CONSUMED', [evidence, key])
+        at = instant(record['at'])
+        candidates = record.get('candidates')
+        if not isinstance(candidates, list) or not candidates or len(set(candidates)) != len(candidates):
+            raise ValueError('record candidates required')
+        for start in candidates:
+            o = s.get('start', start)
+            if o['action'] != 'remove' or o['state'] != 'open':
+                raise Reject('OFFLOAD_START_NOT_SETTLEABLE', [start, key])
+            if start in locked:
+                raise Reject('OFFLOAD_START_LOCKED', [start, locked[start], key])
+            if at < o['at']:
+                raise Reject('OCCURRENCE_ORDER', [start, o['id']])
+            device = s.get('device', o['generation'])
+            if device['state'] == 'removed' or device['bracket'] != o['bracket'] or at < device['fixed_at']:
+                raise Reject('DETACH_TARGET_INVALID', [start, device['id']])
+        records[evidence] = dict(at=at, candidates=sorted(candidates))
+    return settle_batch(s, c, key, batch, records)
+
+
+def attest(s, c):
+    key = c.get('batch', c['id'])
+    batch = s.get('offload_batch', key)
+    narrows = c.get('narrow')
+    if not isinstance(narrows, dict) or not narrows:
+        raise ValueError('attest narrow required')
+    records = {e: dict(record) for e, record in batch['records'].items()}
+    for evidence, candidates in narrows.items():
+        if evidence not in records:
+            raise Reject('OFFLOAD_EVIDENCE_UNKNOWN', [evidence, key])
+        current = records[evidence]['candidates']
+        if not isinstance(candidates, list) or not candidates or not set(candidates) < set(current):
+            raise Reject('OFFLOAD_NARROW_INVALID', [evidence, *current])
+        records[evidence]['candidates'] = sorted(set(candidates))
+    return settle_batch(s, c, key, batch, records)

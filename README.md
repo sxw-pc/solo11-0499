@@ -53,9 +53,13 @@ python3 -B -m towerops structure status --db "$work/demo.sqlite" --as-known-seq 
 | `mount receipt` 验装 | `{"action":"accept","start":"s1","generation":"gen-a","bracket":"north","evidence":"field-quality"}` |
 | `mount receipt` 未安装 | `{"action":"not-installed","start":"s1","generation":"gen-a","bracket":"north","evidence":"field-unused"}` |
 | `mount receipt` 拆离 | `{"action":"detach","start":"removal-start","generation":"gen-a","bracket":"north","evidence":"field-detach"}` |
+| `mount offload` 整批离塔 | `{"batch":"offload-1","records":[{"evidence":"photo-1","at":"2031-02-03T23:20:00Z","candidates":["s1","s2"]}]}` |
+| `mount attest` 补证 | `{"batch":"offload-1","narrow":{"photo-1":["s1"]}}` |
 | `mount withdraw` | `{"request":"r1","revision":3}` |
 
 申请 → 已预留 → 临固开工 → 转实物并结清预留。风险生效时已预留 → 保留，余额继续占用。撤回 → 释放未使用预留，未结开工例外，等待未安装或实际临固证据。实装代次 → 临固 → 验装 → 拆离，每步形成带 `previous` 的支架配置版本。撤件开工使用请求中的目标代次。验装先报 → 待关联 → 前置回执到达后生效或隔离。相同支架可以并存新旧代次。
+
+整批离塔（卸件）：地面见证的离塔记录按批受理，`batch` 缺省取命令 `id`，同批后续记录用 `batch` 指向已有批次追加。每条记录携带证据编号、实际离塔时间和候选拆离开工号；受理时按拆离回执的规则核验候选（仍为未结拆离开工、设备代次与支架实装一致、发生时间不早于开工与临固），并锁定候选开工单与证据编号——其他批次引用报 `OFFLOAD_START_LOCKED` 或 `OFFLOAD_EVIDENCE_CONSUMED`，普通拆离回执报 `OFFLOAD_BATCH_PENDING` 隔离，未卷入批次的明确目标拆离仍走 `mount receipt`。整批必须存在同时成立的解释（每条记录分给一张开工单、每张开工单至多一条记录），否则整批拒绝。本簿采用整组证据粒度（`granularity: group`）：凡在每种解释中都被见证的开工单即按原拆离规则结清——生成拆离回执与支架配置、结清开工与许可、缺陷处置责任随实装转为 `removed`——凭据为该批证据整体（回执 `evidence_id` 为批次号），照片与开工单的逐一对应在唯一确定前不写死，留在批次 `attribution` 之外由 `mount attest` 补证缩小候选后细化；已结清的拆离只补全证据归属，不重复入账。`mount status` 的 `offload_batch` 对象与办理结果可见粒度、已结清开工单（`settled`）和仍待归属的证据编号（`pending`）。
 
 以下示例可在上面初始化的空库直接运行。随后用表中 `crew permit`、`crew enter`、`mount start`、`mount receipt` 依次接续，每次先查询引用版本。
 

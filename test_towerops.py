@@ -53,6 +53,28 @@ class LedgerTests(unittest.TestCase):
     def group(self,group='main'):
         return self.status()['occupancy']['capacity'][group]
 
+    def install_gen(self,key,generation,operator):
+        w = self.w
+        w.request(key,'north',operator,area=2)
+        w.reserve(key)
+        w.permit('job-'+key,'high-install','tech-high',key)
+        w.enter('enter-'+key,'job-'+key,'tech-high')
+        w.start('start-'+key,key,'job-'+key,'tech-high',generation)
+        w.receipt('fix-'+key,'start-'+key,generation,'north','fix')
+        w.receipt('accepted-'+key,'start-'+key,generation,'north','accept')
+        w.exit('exit-'+key,'job-'+key,'tech-high')
+
+    def open_detach(self,generation,operator):
+        w = self.w
+        gen = generation.split('-')[1]
+        w.request('off-'+gen,action='remove',target=generation,target_revision=w.rev('device',generation),
+                  weight=0,area=0,operator=operator)
+        w.reserve('off-'+gen)
+        w.permit('job-off-'+gen,'high-install','tech-high','off-'+gen)
+        w.enter('enter-off-'+gen,'job-off-'+gen,'tech-high')
+        w.start('start-off-'+gen,'off-'+gen,'job-off-'+gen,'tech-high',generation)
+        w.exit('exit-off-'+gen,'job-off-'+gen,'tech-high')
+
     def test_attachment_defect_encounter_and_reopen(self):
         self.init()
         encounter(self.w)
@@ -392,6 +414,145 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.object('job','survey')['state'],'paused')
         self.assertIn('ahead',self.object('job','survey')['evidence'])
         w.exit('exit','survey','scout')
+
+    def test_offload_batch_group_settlement_and_attestation(self):
+        data = json.loads((FIXTURES/'joint.json').read_text())
+        data['objects']['component']['joint']['conservative'] = {'main':[4,7]}
+        path = self.directory/'offload.json'
+        path.write_text(json.dumps(data))
+        self.cli('init','--fixture',str(path))
+        w = self.w
+        for key,gen,op in [('one','gen-a','operator-a'),('two','gen-b','operator-b'),('three','gen-c','operator-c')]:
+            self.install_gen(key,gen,op)
+        self.assertEqual(self.group()['actual'],[6,12])
+        self.assertEqual(self.group('cable')['actual'],[6,0])
+        for gen,op in [('gen-a','operator-a'),('gen-b','operator-b'),('gen-c','operator-c')]:
+            self.open_detach(gen,op)
+        w.defect()
+        self.assertEqual(self.group()['limit'],[4,7])
+        responsibilities = self.status('structure')['objects']['responsibility']
+        self.assertEqual({(r['generation'],r['operator'],r['state']) for r in responsibilities},
+                         {('gen-a','operator-a','open'),('gen-b','operator-b','open'),('gen-c','operator-c','open')})
+        w.at = '2031-02-03T23:30:00Z'
+        first = w.run('mount','offload','batch-1','duty',records=[
+            dict(evidence='photo-1',at='2031-02-03T23:20:00Z',candidates=['start-off-a','start-off-b'])])
+        self.assertEqual(first['granularity'],'group')
+        self.assertEqual(first['settled'],{})
+        self.assertEqual(first['pending'],['photo-1'])
+        self.assertIsNone(first['capacity'])
+        self.assertEqual(self.group()['actual'],[6,12])
+        second = w.run('mount','offload','batch-1-more','duty',batch='batch-1',records=[
+            dict(evidence='photo-2',at='2031-02-03T23:21:00Z',candidates=['start-off-a','start-off-b']),
+            dict(evidence='photo-3',at='2031-02-03T23:22:00Z',candidates=['start-off-b','start-off-c'])])
+        self.assertEqual(set(second['settled']),{'start-off-a','start-off-b','start-off-c'})
+        self.assertEqual(second['attribution'],{'photo-3':'start-off-c'})
+        self.assertEqual(second['pending'],['photo-1','photo-2'])
+        self.assertEqual(second['capacity']['main']['actual'],[0,0])
+        self.assertEqual(self.group()['actual'],[0,0])
+        self.assertEqual(self.group('cable')['actual'],[0,0])
+        for gen in ('gen-a','gen-b','gen-c'):
+            self.assertEqual(self.object('device',gen)['state'],'removed')
+        self.assertEqual(self.object('config',self.object('bracket','north')['config'])['mounted'],{})
+        self.assertEqual({r['state'] for r in self.status('structure')['objects']['responsibility']},{'removed'})
+        starts = {o['id']:o['state'] for o in self.status()['objects']['start']}
+        receipts = {r['start']:r for r in self.status()['objects']['receipt'] if r.get('batch') == 'batch-1'}
+        self.assertEqual(set(receipts),{'start-off-a','start-off-b','start-off-c'})
+        for key in ('start-off-a','start-off-b','start-off-c'):
+            self.assertEqual(starts[key],'settled')
+            self.assertEqual(self.object('request','off-'+key.split('-')[2])['state'],'completed')
+            self.assertEqual(receipts[key]['id'],second['settled'][key])
+            self.assertEqual(receipts[key]['evidence_id'],'batch-1')
+        self.assertEqual(receipts['start-off-a']['evidence_group'],['photo-1','photo-2'])
+        self.assertIsNone(receipts['start-off-a']['attributed_evidence'])
+        self.assertEqual(receipts['start-off-c']['attributed_evidence'],'photo-3')
+        w.at = '2031-02-03T23:35:00Z'
+        w.request('new','north','operator-a',area=2)
+        w.reserve('new')
+        self.assertEqual(self.group()['reserved'],[2,4])
+        self.assertEqual(self.group('cable')['reserved'],[2,0])
+        w.at = '2031-02-03T23:40:00Z'
+        w.run('mount','attest','attest-conflict','duty',batch='batch-1',
+              narrow={'photo-1':['start-off-a'],'photo-2':['start-off-a']},reason='OFFLOAD_INTERPRETATION_CONFLICT')
+        pre_attest = self.status()
+        pre_attest_seq = pre_attest['seq']
+        pre_responsibilities = self.status('structure')['objects']['responsibility']
+        self.assertEqual(self.group()['actual'],[0,0])
+        self.assertEqual(self.group()['reserved'],[2,4])
+        batch = self.object('offload_batch','batch-1')
+        self.assertEqual(batch['state'],'open')
+        self.assertEqual(batch['attribution'],{'photo-3':'start-off-c'})
+        w.at = '2031-02-03T23:50:00Z'
+        attested = w.run('mount','attest','attest-1','duty',batch='batch-1',narrow={'photo-1':['start-off-a']})
+        self.assertEqual(attested['settled'],{})
+        self.assertEqual(attested['pending'],[])
+        self.assertEqual(attested['attribution'],{'photo-1':'start-off-a','photo-2':'start-off-b','photo-3':'start-off-c'})
+        batch = self.object('offload_batch','batch-1')
+        self.assertEqual(batch['state'],'attributed')
+        self.assertEqual(batch['granularity'],'group')
+        current = self.status()
+        self.assertEqual([c['id'] for c in current['objects']['config']],[c['id'] for c in pre_attest['objects']['config']])
+        self.assertEqual(current['objects']['device'],pre_attest['objects']['device'])
+        self.assertEqual(self.status('structure')['objects']['responsibility'],pre_responsibilities)
+        self.assertEqual(self.object('request','new')['state'],'reserved')
+        self.assertTrue(self.object('request','new')['reserved'])
+        self.assertEqual(self.object('mount_permit','permit-new')['state'],'active')
+        receipts = {r['start']:r for r in current['objects']['receipt'] if r.get('batch') == 'batch-1'}
+        self.assertEqual(receipts['start-off-a']['attributed_evidence'],'photo-1')
+        self.assertEqual(receipts['start-off-b']['attributed_evidence'],'photo-2')
+        self.assertEqual(receipts['start-off-c']['attributed_evidence'],'photo-3')
+        self.assertEqual(w.run('mount','attest','attest-1','duty',batch='batch-1',narrow={'photo-1':['start-off-a']}),attested)
+        historical = self.status('mount','--as-known-seq',str(pre_attest_seq))
+        past = next(b for b in historical['objects']['offload_batch'] if b['id'] == 'batch-1')
+        self.assertEqual(past['state'],'open')
+        self.assertEqual(past['attribution'],{'photo-3':'start-off-c'})
+        past_receipts = {r['start']:r for r in historical['objects']['receipt'] if r.get('batch') == 'batch-1'}
+        self.assertIsNone(past_receipts['start-off-a']['attributed_evidence'])
+        self.assertEqual(past_receipts['start-off-a']['evidence_group'],['photo-1','photo-2'])
+        self.assertEqual(historical['occupancy']['capacity']['main']['reserved'],[2,4])
+        w.at = '2031-02-03T23:55:00Z'
+        w.run('mount','offload','batch-2','duty',records=[
+            dict(evidence='photo-1',at='2031-02-03T23:23:00Z',candidates=['start-off-b'])],reason='OFFLOAD_EVIDENCE_CONSUMED')
+        w.run('mount','offload','batch-3','duty',records=[
+            dict(evidence='photo-9',at='2031-02-03T23:23:00Z',candidates=['start-off-a'])],reason='OFFLOAD_START_NOT_SETTLEABLE')
+        w.receipt('late-detach','start-off-a','gen-a','north','detach','START_SETTLED')
+        self.assertEqual(self.object('receipt','late-detach')['state'],'isolated')
+        self.assertEqual(self.group()['actual'],[0,0])
+        self.assertEqual(self.group()['reserved'],[2,4])
+        self.assertEqual([b['id'] for b in self.status()['objects']['offload_batch']],['batch-1'])
+
+    def test_pending_offload_batch_locks_only_its_candidates(self):
+        self.init('mount')
+        w = self.w
+        for key,gen,op in [('one','gen-a','operator-a'),('two','gen-b','operator-b'),('three','gen-c','operator-c')]:
+            self.install_gen(key,gen,op)
+        for gen,op in [('gen-a','operator-a'),('gen-b','operator-b'),('gen-c','operator-c')]:
+            self.open_detach(gen,op)
+        w.at = '2031-02-03T23:30:00Z'
+        first = w.run('mount','offload','batch-x','duty',records=[
+            dict(evidence='photo-x',at='2031-02-03T23:20:00Z',candidates=['start-off-a','start-off-b'])])
+        self.assertEqual(first['settled'],{})
+        self.assertEqual(self.object('offload_batch','batch-x')['state'],'open')
+        w.receipt('blocked-detach','start-off-a','gen-a','north','detach','OFFLOAD_BATCH_PENDING')
+        self.assertEqual(self.object('receipt','blocked-detach')['state'],'isolated')
+        self.assertEqual(self.object('device','gen-a')['state'],'accepted')
+        w.run('mount','offload','batch-y','duty',records=[
+            dict(evidence='photo-y',at='2031-02-03T23:21:00Z',candidates=['start-off-b'])],reason='OFFLOAD_START_LOCKED')
+        w.run('mount','offload','batch-early','duty',records=[
+            dict(evidence='photo-early',at='2031-02-03T23:05:00Z',candidates=['start-off-c'])],reason='OCCURRENCE_ORDER')
+        w.receipt('plain-detach','start-off-c','gen-c','north','detach')
+        self.assertEqual(self.object('device','gen-c')['state'],'removed')
+        self.assertEqual(self.group()['actual'],[4,8])
+        self.assertEqual(self.object('offload_batch','batch-x')['state'],'open')
+        attested = w.run('mount','attest','attest-x','duty',batch='batch-x',narrow={'photo-x':['start-off-a']})
+        self.assertEqual(set(attested['settled']),{'start-off-a'})
+        self.assertEqual(attested['pending'],[])
+        self.assertEqual(attested['capacity']['main']['actual'],[2,4])
+        self.assertEqual(self.object('device','gen-a')['state'],'removed')
+        self.assertEqual(self.object('device','gen-b')['state'],'accepted')
+        self.assertEqual(self.object('offload_batch','batch-x')['state'],'attributed')
+        w.receipt('late-plain-detach','start-off-b','gen-b','north','detach')
+        self.assertEqual(self.object('device','gen-b')['state'],'removed')
+        self.assertEqual(self.group()['actual'],[0,0])
 
     def test_component_coverage_requires_all_inspections(self):
         data = json.loads((FIXTURES/'structure.json').read_text())
